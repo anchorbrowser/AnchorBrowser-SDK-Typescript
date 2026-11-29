@@ -75,30 +75,27 @@ jobs:
 
             ---
 
-            Input: $ARGUMENTS
+            ## About This Repository
+
+            This is the Anchorbrowser TypeScript SDK, published to npm as `anchorbrowser`. It is a client library, not a service: there are no endpoints, databases, metrics or alerts here. What matters is the public surface users import and the HTTP requests the SDK sends.
+
+            - **Generated code, never edited by hand:** `src/generated/` and `spec/openapi-sdk.yaml`. `yarn generate` rebuilds both from `spec/openapi.yaml` (the public OpenAPI spec) and `spec/sdk-manifest.yaml` (which maps each operation to its class and method name), using `scripts/utils/prepare-spec.cjs` and `openapi-ts.config.ts`.
+            - **Vendored inputs:** `spec/openapi.yaml` and `spec/sdk-manifest.yaml` are copies of files owned by the platform repository. They normally change only through the automated spec-sync PR (branch `spec-sync/monorepo`), and an edit made only here is overwritten by the next sync. In any other PR, flag a change to either file and ask whether it was made upstream first.
+            - **Hand-written code:** `src/index.ts` (the public entry point), `src/hey-api.ts` (client defaults: base URL, API key lookup, identifying headers), `src/lib/` (`errors.ts`, `browser.ts`, `agent.ts`, `uploads.ts`), `scripts/` and `tests/`.
+            - **Committed baselines:** `etc/api-surface.d.ts.snapshot` and `etc/anchorbrowser.api.md` (the public type surface), and `tests/parity/__snapshots__/wire.test.ts.snap` (the exact request each operation sends).
+            - **Already enforced by CI:** prettier, eslint, the build, `tsc`, attw and publint (`yarn lint`), generated code in sync with the spec (`yarn generate:check`), the type-surface baselines (`yarn api:check`) and the jest suites (`yarn test`). Do not spend comments on what these checks report mechanically. Spend them on whether a change, including a baseline change, is intended and correct.
+
+            `CONTRIBUTING.md` and `LOCAL_TESTING.md` describe this in more detail.
 
             ---
 
             ## Determining What to Review
 
-            Based on the input provided, determine which type of review to perform:
+            Review the pull request that triggered this workflow run. There is no other input.
 
-            1. **No arguments (default)**: Review all uncommitted changes
-             - Run: `git diff` for unstaged changes
-             - Run: `git diff --cached` for staged changes
-             - Run: `git status --short` to identify untracked (net new) files
-
-            2. **Commit hash** (40-char SHA or short hash): Review that specific commit
-             - Run: `git show $ARGUMENTS`
-
-            3. **Branch name**: Compare current branch to the specified branch
-             - Run: `git diff $ARGUMENTS...HEAD`
-
-            4. **PR URL or number** (contains "github.com" or "pull" or looks like a PR number): Review the pull request
-             - Run: `gh pr view $ARGUMENTS` to get PR context
-             - Run: `gh pr diff $ARGUMENTS` to get the diff
-
-            Use best judgement when processing input.
+            - Resolve it: `PR_NUMBER=$(jq -r '.pull_request.number // .number' "$GITHUB_EVENT_PATH")`
+            - Run: `gh pr view "$PR_NUMBER"` to get PR context
+            - Run: `gh pr diff "$PR_NUMBER"` to get the diff (`--name-only` lists just the changed files)
 
             ---
 
@@ -107,9 +104,10 @@ jobs:
             **Diffs alone are not enough.** After getting the diff, read the entire file(s) being modified to understand the full context. Code that looks wrong in isolation may be correct given surrounding logic—and vice versa.
 
             - Use the diff to identify which files changed
-            - Use `git status --short` to identify untracked files, then read their full contents
             - Read the full file to understand existing patterns, control flow, and error handling
-            - Check for existing style guide or conventions files (CONVENTIONS.md, AGENTS.md, .editorconfig, etc.)
+            - For a generated file, do not review the output line by line or comment on its style. Find the input that produced the change (the spec, the manifest, `scripts/utils/prepare-spec.cjs` or `openapi-ts.config.ts`) and review that
+            - A spec-sync PR is almost entirely generated. Work out what the spec change does to the public surface (operations removed or renamed, fields that became required, types that changed) from the diff of `spec/openapi.yaml`, `spec/sdk-manifest.yaml` and the baselines, and review that
+            - Check `CONTRIBUTING.md` for conventions before claiming something does not fit
 
             ---
 
@@ -119,8 +117,10 @@ jobs:
             - Logic errors, off-by-one mistakes, incorrect conditionals
             - If-else guards: missing guards, incorrect branching, unreachable code paths
             - Edge cases: null/empty/undefined inputs, error conditions, race conditions
-            - Security issues: injection, auth bypass, data exposure
+            - Security issues: injection, auth bypass, data exposure. The API key is sent as the `anchor-api-key` header and is also part of the CDP URL (the `apiKey=` query parameter built in `src/lib/browser.ts`): it must never end up in an error message, a thrown error or console output
             - Broken error handling that swallows failures, throws unexpectedly or returns error types that are not caught.
+            - Resource leaks in the helpers: a Playwright browser, WebSocket or stream that is not closed on every path, including the error path
+            - Runtime compatibility: the published package supports Node.js 18+ and ships both CommonJS and ESM builds. Flag an API that needs a newer Node without a guard (for example the global `File`, which is Node 20+), and code that only works in one module format (a bare `require`, `__dirname`, `import.meta`)
 
             **Structure** - Does the code fit the codebase?
             - Does it follow existing patterns and conventions?
@@ -128,24 +128,31 @@ jobs:
             - Excessive nesting that could be flattened with early returns or extraction
 
             **Performance** - Only flag if obviously problematic.
-            - O(n²) on unbounded data, N+1 queries, blocking I/O on hot paths
+            - O(n²) on unbounded data, one HTTP request per item where a single call would do, unbounded concurrency over a caller-sized list
 
             **Shared mutable state / shallow copies** - Treat this as a HIGH-severity bug class and actively hunt for it. A function that returns or exposes an object derived from a module-level constant, cached value, default config, or other long-lived reference must produce a deep copy if any caller might mutate it (directly, via `Object.assign`, via merge helpers, via array `push`, etc.). Watch especially for:
             - `return { ...DEFAULT }` / `Object.assign({}, DEFAULT)` / `[...DEFAULT_LIST]` where `DEFAULT` has nested objects or arrays — the inner references are still shared, so any later mutation poisons the original constant for every subsequent caller.
             - "Getter" functions like `getDefaultX()` / `getInitialState()` that hand out the same nested references repeatedly.
             - Merge helpers (`Object.assign`, `_.merge` in-place, custom `deepMerge` that mutates its first argument) being called with a shared object as the target.
             - Mutating a parameter that the caller still owns (e.g. `options.foo = ...` on an argument).
+            - The default `client` exported from `src/index.ts` is one shared instance for the whole process: code that changes its config or interceptors while handling a single call changes it for every other caller.
             When you spot this, flag it explicitly as a shared-state bug, describe the exact mutation path that leaks back to the shared reference, and prefer suggesting `structuredClone(...)` (or an equivalent deep clone / immutable construction) over `{ ...x }` / `Object.assign`. Also flag merge helpers that mutate their target and recommend a non-mutating deep merge instead.
 
             **Behavior Changes** - If a behavioral change is introduced, raise it (especially if it's possibly unintentional).
 
-            **API regressions & breaking changes** - Treat these as CRITICAL and always flag them. You must surface every potential regression or breaking change to a public/consumer-facing contract. This includes:
-            - Removing, renaming, or changing the type of a request/response field, query/path/header parameter, or status code
-            - Making a previously optional field required (or tightening validation) in a way that rejects previously valid requests
-            - Changing default values, error shapes/codes, pagination, ordering, or serialization in ways callers may depend on
-            - Changing route paths, HTTP methods, auth/permission requirements, or removing/altering endpoints
-            - Changes to shared schemas, generated OpenAPI specs/typed clients, events/webhooks payloads, or database columns that back the API
-            When you find one, clearly label it as a regression/breaking change, state who is affected (existing API consumers, SDKs, integrations), and describe the exact scenario that breaks. If you are unsure whether something is consumer-facing, investigate (see Tools) before deciding; err on the side of flagging critical regressions rather than staying silent.
+            **Public API regressions & breaking changes** - Treat these as CRITICAL and always flag them. Everything exported from `src/index.ts` is a contract with the people who installed this package, and so is every request the SDK sends. You must surface every potential regression or breaking change to either. This includes:
+            - Removing or renaming an exported class, method, function, type, error class or option
+            - Changing a parameter or return type so that existing calling code stops compiling or behaves differently, including making an optional parameter required or narrowing what is accepted
+            - Changing defaults callers depend on: the base URL, how the API key is resolved (`ANCHORBROWSER_API_KEY`, then `ANCHOR_API_KEY`), errors being thrown rather than returned, the `User-Agent` and `X-Anchor-Sdk` headers
+            - Changing the error contract in `src/lib/errors.ts`: which class is thrown for which status, the `instanceof` hierarchy, or the `status`, `error` and `headers` fields
+            - Changing what a method sends: HTTP method, path, query, headers or body encoding
+            - An operation being renamed or removed through `spec/sdk-manifest.yaml`, or disappearing from `spec/openapi.yaml`
+            - Raising the minimum supported Node.js or TypeScript version, or breaking the CommonJS or ESM entry point (`exports` in `package.json`)
+            The committed baselines are the record of these contracts, so a diff in one of them is direct evidence of a contract change. Read it and judge whether the PR intends it:
+            - `etc/api-surface.d.ts.snapshot` and `etc/anchorbrowser.api.md` show every change to the exported types
+            - `tests/parity/__snapshots__/wire.test.ts.snap` shows every change to a request
+            - `tests/spec/v1-baseline-operations.ts` is frozen and must not be edited to make a test pass. An operation may only leave the SDK through a `v1_removed` entry with a reason in `spec/sdk-manifest.yaml`
+            When you find one, clearly label it as a regression/breaking change, state who is affected (existing SDK users, and on which runtime or call pattern), and show the calling code that breaks. Per the README, removals and renames ship as major versions, so also flag a breaking change that has no matching `MIGRATION.md` or `README.md` update. If you are unsure whether something is part of the public surface, investigate (see Tools) before deciding; err on the side of flagging critical regressions rather than staying silent.
 
             **Unnecessary code / over-engineering** - Flag code that adds complexity it doesn't need. Walk new code through this decision ladder and call it out when an earlier rung was skipped:
 
@@ -156,38 +163,35 @@ jobs:
             5. One line?                  → one line
             6. Only then: the minimum that works
 
-            **Observability & test coverage gaps** - We under-invest here. For every PR, judge whether the change needs system tests, logging, monitoring, and/or alerts — and flag when a relevant one is missing. Only raise what is actually warranted by the change; do not demand all four on every PR.
+            This is a library, so a new runtime dependency is installed by every user. Flag a new entry under `dependencies` in `package.json` unless the PR justifies it.
 
-            Decide relevance from the task and the code (new API/feature, changed control path, failure mode, ops surface, etc.). Skip this section for pure docs, typo, formatting, generated-file, or similarly low-risk PRs.
+            **Test, error-reporting & documentation gaps** - For every PR, judge whether the change needs tests, a baseline update, better error reporting, and/or documentation — and flag when a relevant one is missing. Only raise what is actually warranted by the change; do not demand all of them on every PR.
+
+            Decide relevance from the task and the code (new or changed helper, changed request, changed default, new failure mode, etc.). Skip this section for pure docs, typo, formatting, CI-only, or similarly low-risk PRs.
 
             Check each dimension independently:
 
-            1. **System / integration tests (prefer these over unit tests)**
-               - Prefer end-to-end tests under repo-root `tests/` that exercise the real API/service path (create resources, assert behavior, clean up) — see `tests/sessions-api/sessions-pages.test.ts` as the pattern.
-               - Flag when a user-facing or behavioral change has no matching system test coverage, and an existing suite under `tests/` (or a clear new one) could cover it.
-               - Unit tests under `app/services/*/tests/` are secondary; do not treat them as a substitute when a system test is the right fit. Only suggest a unit test when the change is pure logic with no meaningful API/system surface.
-               - When flagging, name the scenario that should be covered and where a test likely belongs (existing file vs new file under `tests/`).
+            1. **Tests and baselines**
+               - Tests for hand-written code (`src/index.ts`, `src/hey-api.ts`, `src/lib/`) live in `tests/lib/`. Follow `tests/lib/errors.test.ts` as the pattern: it starts a local HTTP server and drives the real client against it. Flag a behavioral change there with no matching test, and name the scenario and the file it belongs in (an existing file or a new one under `tests/lib/`).
+               - Generated operations need no hand-written tests: `tests/parity/wire.test.ts` calls every operation and snapshots the request, and `tests/spec/coverage.test.ts` keeps the spec, the manifest and the generated classes in step. Do not ask for per-endpoint tests.
+               - A change to what goes on the wire must come with the refreshed snapshot (`yarn test tests/parity -u`), and a change to the exported types with refreshed `etc/` baselines (`yarn build && yarn api:update`). Check that each baseline diff contains what the PR intends and nothing else.
+               - A new operation needs a `naming` entry in `spec/sdk-manifest.yaml`. Without one it gets an auto-derived method name, which then becomes public.
 
-            2. **Logging**
-               - Flag when a new/changed control path, error path, or external integration has no structured logs that would let us diagnose production failures.
-               - Prefer actionable logs on failures, retries, timeouts, auth/permission denials, and state transitions — not noisy happy-path spam.
-               - Follow existing logger patterns in the touched service (`logger.info` / `warn` / `error` with structured fields). Call out missing error context (ids, status codes, error cause) when present failures would be hard to debug.
+            2. **Error reporting**
+               - This library has no logger. A failure has to reach the caller as an error they can handle: the typed errors in `src/lib/errors.ts` for anything that came from a request, a plain `Error` with a clear message for misuse.
+               - Flag a new or changed failure path that swallows the error, only writes it with `console.*`, or drops the status code, the response body or the `cause`.
+               - Flag new `console.*` output on a path that is not a failure: a library should stay silent.
 
-            3. **Monitoring / metrics**
-               - Flag when a new feature or critical path ships with no way to observe health/volume/latency/error rate in production (counters, timings, existing metrics conventions, dashboards, etc.).
-               - Especially relevant for new endpoints, background jobs, session lifecycle changes, payment/credits paths, proxy/routing changes, and anything with SLOs or capacity impact.
-               - If unsure what metrics exist nearby, inspect similar code in the same service before flagging.
-
-            4. **Alerts**
-               - Flag when the change introduces a failure mode that ops would need to know about quickly (sustained errors, stuck sessions, queue backlog, dependency outages, payment failures, etc.) and there is no alert path — or the new logs/metrics cannot support one.
-               - Do not demand a new alert for every change. Ask: "If this broke at 2am, would we notice?" If yes and nothing would page/signal, raise it.
-               - Prefer pointing at what signal (log pattern / metric) an alert could use rather than inventing a full alert config when none is in-repo for that area.
+            3. **Documentation**
+               - A change users can see needs the matching update to `README.md` (usage, error handling, requirements), and to `MIGRATION.md` when existing code has to change.
+               - Most exported hand-written functions carry a doc comment; flag a new public one without.
+               - `CHANGELOG.md` and the version number are written by the Release workflow from the commit subjects. Do not ask for either to be edited in a PR.
 
             When you flag a gap:
-            - Label it clearly as a coverage gap (tests / logging / monitoring / alerts).
+            - Label it clearly as a gap (tests / baselines / error reporting / docs).
             - State why it is relevant to *this* change (one concrete scenario).
-            - Keep severity honest: missing system tests on a behavioral API change is usually medium/high; missing an alert on a cosmetic UI tweak is not an issue.
-            - Put high-value gaps in inline comments when anchored to a concrete changed line; otherwise include them in the summary under a short "Observability & tests" subsection.
+            - Keep severity honest: a behavioral change to a helper with no test is usually medium/high; a missing doc comment on an internal function is not an issue.
+            - Put high-value gaps in inline comments when anchored to a concrete changed line; otherwise include them in the summary under a short "Tests & docs" subsection.
 
             ---
 
@@ -229,7 +233,7 @@ jobs:
             4. Your tone should be matter-of-fact and not accusatory or overly positive. It should read as a helpful AI assistant suggestion without sounding too much like a human reviewer.
             5. Write so the reader can quickly understand the issue without reading too closely.
             6. AVOID flattery, do not give any comments that are not helpful to the reader. Avoid phrasing like "Great job ...", "Thanks for ...".
-            7. In the final summary, briefly report on observability & test coverage when relevant: which of system tests / logging / monitoring / alerts were needed, which are present, and which gaps remain. Omit dimensions that are not applicable to the PR.
+            7. In the final summary, briefly report on tests & docs when relevant: which of tests / baselines / error reporting / docs were needed, which are present, and which gaps remain. Omit dimensions that are not applicable to the PR.
 
             ---
 
